@@ -21,6 +21,7 @@ import os
 import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -531,7 +532,11 @@ class Session:
                 self._cache.move_to_end(key)
         if got is None:
             fr = Frame(scale, (ox + x0, oy + y0), math.radians(angle), pivot)
-            got = self.mosaic().render(fr, 0, 0, max(1, math.ceil(w * scale)), max(1, math.ceil(h * scale)))
+            W, H = max(1, math.ceil(w * scale)), max(1, math.ceil(h * scale))
+            mos, rows = self.mosaic(), max(256, -(-H // 4))     # in bands side by side: a view waits on its render
+            with ThreadPoolExecutor(4) as ex:
+                parts = list(ex.map(lambda y: mos.render(fr, 0, y, W, min(rows, H - y), serial=True), range(0, H, rows)))
+            got = tuple(np.concatenate(a) for a in zip(*parts))
             with self._lock:
                 self._cache[key] = got
                 while len(self._cache) > 8:

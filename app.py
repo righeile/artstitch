@@ -456,7 +456,9 @@ def view_png():
     else:
         if mode != "result" and cov.min() < 1:
             bgr = np.dstack([bgr, np.round(cov * 255).astype(np.uint8)])
-        ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        # stored and unfiltered: 26 ms, where deflate's fastest took 450 for a Retina-sized view; the bytes stay on
+        # this machine (127.0.0.1).  19, 8: IMWRITE_PNG_FILTER, _NONE, named from OpenCV 4.11, ignored before it
+        ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 0, 19, 8])
         mime = "image/png"
     return Response(buf.tobytes(), mimetype=mime, headers={"Cache-Control": "no-store"})
 

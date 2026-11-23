@@ -34,7 +34,7 @@ import compose
 from align import (STIFF, SURE, _bending, _unaffine, _best_per_pair, _good, align_set, coarse_pair, connected,
                    hand_layout, overlapping_pairs, solve_rigid)
 from geometry import Frame, Layout, rot
-from ncc import fast_shape, masked_ncc_map, pack_fft, peak
+from ncc import fast_shape, high_pass, masked_ncc_map, pack_fft, peak
 from session import Session
 
 TMP = tempfile.mkdtemp(prefix="artstitch_test_")
@@ -55,6 +55,16 @@ def test_ncc_shift_direction_and_window():
     assert abs(near["tx"] - 30) < 0.1 and abs(near["ty"] - 12) < 0.1, near
     away = peak(n, c, fs, (6, 6), saturation=1000.0, centre=(-60, 40))   # ... and only what is inside it
     assert away["ncc"] < 0.6, away
+
+
+def test_high_pass_blur_is_scipys():
+    """OpenCV blurs for the high pass now: scipy's gaussian_filter(mode='nearest') to float32 rounding, kernels wider
+    than the image included."""
+    rng = np.random.default_rng(3)
+    for shape in ((3, 4), (17, 60), (300, 200)):
+        a = (rng.random(shape) * 255).astype(np.float32) + np.linspace(0, 80, shape[1], dtype=np.float32)
+        for s in (2.0, 6.0):
+            assert np.abs(high_pass(a, s) - (a - ndi.gaussian_filter(a, s, mode="nearest"))).max() < 1e-3, (shape, s)
 
 
 def test_coarse_pair_unequal_sizes():

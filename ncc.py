@@ -13,9 +13,9 @@ FFT wrap-around for negative shifts.
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from scipy import fft as sfft
-from scipy import ndimage as ndi
 
 
 def fast_shape(h: int, w: int) -> tuple[int, int]:
@@ -109,4 +109,5 @@ def peak(ncc: np.ndarray, counts: np.ndarray, fshape: tuple[int, int],
 def high_pass(img: np.ndarray, sigma: float) -> np.ndarray:
     """Remove smooth illumination differences, keep texture."""
     a = img.astype(np.float32)
-    return a - ndi.gaussian_filter(a, sigma, mode="nearest")
+    r = int(4.0 * sigma + 0.5)                   # scipy's gaussian_filter(mode="nearest") to float32 rounding, 30x faster
+    return a - cv2.GaussianBlur(a, (2 * r + 1, 2 * r + 1), sigma, borderType=cv2.BORDER_REPLICATE)

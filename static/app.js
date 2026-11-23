@@ -267,19 +267,23 @@
       if (!this.info || !this.W) return;
       if (this.inflight) { this.again = true; return; }
       const [vw, vh] = this.info.size, z = this.z, s = Math.min(1, z), pad = 0.25;
-      const hw = this.W / 2 / z * (1 + pad), hh = this.H / 2 / z * (1 + pad);
-      const x0 = Math.max(0, Math.floor(this.cx - hw)), y0 = Math.max(0, Math.floor(this.cy - hh));
-      const x1 = Math.min(vw, Math.ceil(this.cx + hw)), y1 = Math.min(vh, Math.ceil(this.cy + hh));
-      if (x1 - x0 < 1 || y1 - y0 < 1) return;
-      const q = new URLSearchParams({ mode: this.opts.mode, x0, y0, w: x1 - x0, h: y1 - y0, s: s.toPrecision(6),
-        v: S.sess.ver, a: S.adjVer, e: S.epoch });
+      const q = new URLSearchParams({ mode: this.opts.mode, s: s.toPrecision(6), v: S.sess.ver, a: S.adjVer, e: S.epoch });
       const extra = this.opts.params ? this.opts.params() : {};
       Object.keys(extra).forEach((k) => extra[k] && q.set(k, extra[k]));
+      const what = this.gen + '?' + q, t = this.tile, sw = this.W / 2 / z, sh = this.H / 2 / z;
+      if (t && t.what === what && t.x0 <= Math.max(0, this.cx - sw) && t.y0 <= Math.max(0, this.cy - sh) &&
+          t.x1 >= Math.min(vw, this.cx + sw) && t.y1 >= Math.min(vh, this.cy + sh)) {
+        this.spin.classList.add('hidden'); return;            // all on screen is drawn already: a pan inside the margin
+      }
+      const x0 = Math.max(0, Math.floor(this.cx - sw * (1 + pad))), y0 = Math.max(0, Math.floor(this.cy - sh * (1 + pad)));
+      const x1 = Math.min(vw, Math.ceil(this.cx + sw * (1 + pad))), y1 = Math.min(vh, Math.ceil(this.cy + sh * (1 + pad)));
+      if (x1 - x0 < 1 || y1 - y0 < 1) return;
+      Object.entries({ x0, y0, w: x1 - x0, h: y1 - y0 }).forEach(([k, v]) => q.set(k, v));
       const gen = this.gen, img = new Image();
       this.inflight = true; this.spin.classList.remove('hidden');
       const done = (ok) => {
         this.inflight = false;
-        if (ok && gen === this.gen) { this.tile = { img, x0, y0, s }; this.draw(); }
+        if (ok && gen === this.gen) { this.tile = { img, x0, y0, x1, y1, s, what }; this.draw(); }
         if (this.again || gen !== this.gen) { this.again = false; this.schedule(); } else this.spin.classList.add('hidden');
       };
       img.onload = () => done(true);

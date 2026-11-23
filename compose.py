@@ -25,6 +25,8 @@ of what Reposition leaves at a seam.  On flat paper on a flatbed it fits 1.0.
 from __future__ import annotations
 
 import math
+import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -433,6 +435,12 @@ def plan_seams(lay: Layout, store, paths, progress: Progress = _quiet, even: boo
     return Plan(f, ext[0].copy(), lab, gains, fld, vig)
 
 
+# one remap at a time for renders started side by side (a view's bands): OpenCV spreads each over every core already,
+# and four at once took 3x as long as one after another (its GCD pool on a Mac).  Not for dust's or export's threads,
+# whose remaps fall between other work: there the lock cost dust 1.5 s of 10
+REMAP = threading.Lock()
+
+
 class Mosaic:
     """Layout + seams + tiles: ``render`` any region of any frame."""
 
@@ -451,7 +459,10 @@ class Mosaic:
         M = np.hstack([frame.A / p.f, ((frame.b - p.ext0) / p.f)[:, None]]).astype(np.float64)
         m = cv2.warpAffine(self._label_mask(k), M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                            borderMode=cv2.BORDER_CONSTANT, borderValue=0)      # <=1/8 px position steps: fine for a mask
-        return np.clip((m - 0.5) * (p.f / max(self.feather, 0.5)) + 0.5, 0.0, 1.0)
+        m -= 0.5                                   # in place, here and in render: a fresh array a step was most of the time
+        m *= p.f / max(self.feather, 0.5)
+        m += 0.5
+        return np.clip(m, 0.0, 1.0, out=m)
 
     def correction(self, k: int, frame: Frame, w: int, h: int) -> np.ndarray:
         """``fit_field``'s smooth low-band correction for tile k over a (h, w) window of ``frame``."""
@@ -467,7 +478,8 @@ class Mosaic:
         x0, y0, x1, y1 = max(lo[0], 0), max(lo[1], 0), min(hi[0], w), min(hi[1], h)
         return (int(x0), int(y0), int(x1), int(y1)) if x0 < x1 and y0 < y1 else None
 
-    def render(self, frame: Frame, x0: int, y0: int, w: int, h: int, interp: int | None = None, each=None):
+    def render(self, frame: Frame, x0: int, y0: int, w: int, h: int, interp: int | None = None, each=None,
+               serial: bool = False):
         """Window [x0, x0+w) x [y0, y0+h) of ``frame``: float32 RGB in 0..1, and coverage.
 
         Source: the full-resolution tile when the frame is near 1:1 (Lanczos),
@@ -503,21 +515,26 @@ class Mosaic:
             sub = fr.sub(xa, ya)
             ux, uy = self.lay.tile_maps(k, sub, (yb - ya, xb - xa), cs=16)
             src = self.store.get(self.paths[k]).rgb if fp == 1 else self.store.proxy(self.paths[k], fp)
-            im = cv2.remap(src, ((ux - (fp - 1) / 2) / fp).astype(np.float32),
-                           ((uy - (fp - 1) / 2) / fp).astype(np.float32),
-                           interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            mx, my = (ux, uy) if fp == 1 else (((ux - (fp - 1) / 2) / fp).astype(np.float32),
+                                               ((uy - (fp - 1) / 2) / fp).astype(np.float32))
+            with REMAP if serial else nullcontext():
+                im = cv2.remap(src, mx, my, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
             top = 65535.0 if src.dtype == np.uint16 else 255.0
             valid = self.lay.valid_from_maps(k, ux, uy, margin=0.0)
             wc = wk[ya:yb, xa:xb] * valid
-            px = im.astype(np.float32) * (self.plan.gains[k] / top).astype(np.float32)
+            # OpenCV for the color axis: numpy's broadcasts over 3 channels ran 3 at a time, 4x slower (same floats)
+            px = cv2.multiply(im, (*(self.plan.gains[k] / top).astype(np.float32).tolist(), 0.0), dtype=cv2.CV_32F)
             if self.plan.vig is not None:
                 px *= vig_factor(self.plan.vig, tile_radius(self.lay, k, ux, uy))
             if self.plan.field is not None:
-                px = px + self.correction(k, sub, xb - xa, yb - ya)
-            acc[ya:yb, xa:xb] += px * wc[..., None]
+                px += self.correction(k, sub, xb - xa, yb - ya)
             wsum[ya:yb, xa:xb] += wc
+            acc[ya:yb, xa:xb] += cv2.multiply(px, cv2.merge([wc, wc, wc]), dst=None if each else px)
             if each:
                 s = wsum[ya:yb, xa:xb]
                 each(k, xa, ya, px, valid, np.divide(wc, s, out=np.zeros_like(wc), where=s > 0))
-        out = acc / np.maximum(wsum, 1e-6)[..., None]
-        return np.clip(out, 0.0, 1.0), wsum > 1e-3
+        cov = wsum > 1e-3
+        np.maximum(wsum, 1e-6, out=wsum)
+        for c in range(3):                                  # OpenCV's divide is not numpy's to the last bit
+            acc[..., c] /= wsum
+        return np.clip(acc, 0.0, 1.0, out=acc), cov
