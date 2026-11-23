@@ -32,7 +32,7 @@ import export
 import tiles
 import compose
 from align import (STIFF, SURE, _bending, _unaffine, _best_per_pair, _good, align_set, coarse_pair, connected,
-                   hand_layout, overlapping_pairs, solve_rigid)
+                   hand_layout, outer_border, overlapping_pairs, solve_rigid)
 from geometry import Frame, Layout, rot
 from ncc import fast_shape, high_pass, masked_ncc_map, pack_fft, peak
 from session import Session
@@ -1632,6 +1632,21 @@ def test_reposition_only_turns_and_shifts_and_the_session_remembers_it():
     assert Session(paths, tiles.TileStore()).warp is True          # a new set bends, as it always did
 
 
+def test_keep_outline_bends_the_scans_only_inside():
+    """The warp with the outside held.  Where a scan's edge is the outside of the set it stays where the turn and
+    shift put it -- to a hair, all along, not only at the points the solve holds -- and the seams still close by
+    bending what lies between.  A side another scan covers is a seam, and is not held."""
+    paths, gt = scans("grid")
+    lay, rep = align_set(tiles.TileStore(), paths, keep_outline=True)
+    held = outer_border(lay, step=2.0)
+    moved = max(float(np.abs(lay.disp(k, P)).max()) for k, P in held)
+    assert moved < 0.01, moved                                     # bending freely: 6.7 px
+    worst = max(rms for rms, _ in _pair_error(lay, gt).values())
+    assert worst < 0.5, worst                                      # freely 0.05, Reposition over 4
+    reach = max(float(np.min(lay.rigid_inv(k, P), 1).max()) for k, P in held if k == 0)
+    assert reach < 600, reach                     # scan 1 (top left) is held along its top and left edges only
+
+
 def test_the_page_can_hand_over_tilts_and_a_trim():
     """What the scanner measured and what the user typed reach the session through the routes."""
     import app
@@ -1645,6 +1660,7 @@ def test_the_page_can_hand_over_tilts_and_a_trim():
     assert c.post("/api/session/settings", json={"trim_mm": 99}).get_json()["trim_mm"] == 25.0
     assert c.post("/api/session/settings", json={"trim_mm": 3}).get_json()["trim_mm"] == 3.0
     assert c.post("/api/session/settings", json={"warp": False}).get_json()["warp"] is False
+    assert c.post("/api/session/settings", json={"keep_outline": True}).get_json()["keep_outline"] is True
     assert c.post("/api/session/settings", json={"even": False}).get_json()["even"] is False
     assert abs(np.max(app.STATE["session"].trim_px()) - 3 * 1200 / 25.4) < 1e-6   # no dpi in the file
 

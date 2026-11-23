@@ -87,6 +87,8 @@
           <input type="number" id="dpiIn" class="mini" style="width:78px" min="1" step="1" placeholder="from file"> dpi</label>
         <label class="row" title="Place the scans without bending them, the way Photoshop&apos;s Reposition does. A sheet does not lie flat on the glass, so each scan keeps its own bow and the seams close to several pixels instead of a fraction of one: the cut hides that in paint and shows it where a hard edge in the picture crosses a seam. Leave it off unless you have a reason not to warp.">
           <input type="checkbox" id="noWarp"> Reposition only, do not bend the scans</label>
+        <label class="row" title="Bend the scans to close the seams, but only inside: wherever a scan&apos;s edge is the outside of the artwork it stays where the turn and shift put it, so the outline keeps the scanner&apos;s own geometry -- straight, square and true to size. Near the outside the seams then close only as far as the scans already agree there.">
+          <input type="checkbox" id="keepOutline"> Keep the outline, bend only inside</label>
         <label class="row" title="Fit one lens-style falloff shared by every scan, and blend the slow half of the brightness across each cut while the detail still comes from one scan only. A flatbed lamp is even and a sheet lies flat, so on scans both find nothing and change nothing; a photograph or a microscope field darkens towards its corners, and that is what this takes out. Turn it off to have each scan exactly as it came, with one brightness apiece.">
           <input type="checkbox" id="evenLight" checked> Even out the lighting across the scans</label>
         <span class="spacer"></span>

@@ -510,11 +510,15 @@ def _affine(gy: int, gx: int) -> np.ndarray:
 #: tens of pixels; over 1e-2 it starts damping the bend the matches did ask for.
 GAUGE = 3e-4
 
+#: How hard ``keep_outline`` holds the outside, against matches that weigh ncc^2 / (0.15 f)^2 -- ten at most.
+PIN = 1e6
 
-def solve_mesh(lay: Layout, sets: list[tuple], f: int, sigma_c: float = 3.0, robust: int = 3) -> None:
+
+def solve_mesh(lay: Layout, sets: list[tuple], f: int, sigma_c: float = 3.0, robust: int = 3, pins=()) -> None:
     """One sparse least squares for the meshes' update, added to ``lay.D``.
 
-    ``sets`` are (a, b, X, delta, ncc).  Row: dD_a(X) - dD_b(X) = delta.
+    ``sets`` are (a, b, X, delta, ncc).  Row: dD_a(X) - dD_b(X) = delta.  ``pins`` are (k, P), mosaic points
+    whose displacement in scan k is held at nothing (``outer_border``).
     """
     # Every scan's mesh moves and none is held at zero.  A sheet bows a little differently every time,
     # so pinning one would hand the artwork that scan's own bow -- which the seams, agreeing with each
@@ -542,6 +546,15 @@ def solve_mesh(lay: Layout, sets: list[tuple], f: int, sigma_c: float = 3.0, rob
         wts.append(w)
         src.append(np.full(m, si))
         r0 += m
+    data = r0
+    for k, P in pins:                                       # where each stands now, plus the update, is nothing
+        idx, wgt = lay.weights(k, P)
+        rows.append(np.repeat(np.arange(r0, r0 + len(P)), 4))
+        cols.append((off[k] + idx).ravel())
+        vals.append(wgt.ravel())
+        rhs.append(-lay.disp(k, P))
+        wts.append(np.full(len(P), PIN))
+        r0 += len(P)
     A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(r0, N))
     rhs = np.vstack(rhs)
     w = np.concatenate(wts)
@@ -562,6 +575,7 @@ def solve_mesh(lay: Layout, sets: list[tuple], f: int, sigma_c: float = 3.0, rob
         res = np.hypot(*(A @ x - rhs).T)
         c = max(1.5 * f * 0.15 * 3, 1.0)                        # ~3 sigma of the matcher at this scale
         rob = 1.0 / (1.0 + (res / c) ** 2)
+        rob[data:] = 1.0                                    # a pin is never an outlier
     for k in free:
         gy, gx = lay.D[k].shape[:2]
         lay.D[k] += x[off[k]:off[k] + gy * gx].reshape(gy, gx, 2)
@@ -597,15 +611,38 @@ def overlapping_pairs(lay: Layout, min_frac: float = 0.04) -> list[tuple[int, in
     return out
 
 
+def outer_border(lay: Layout, step: float = 16.0) -> list[tuple[int, np.ndarray]]:
+    """(k, P): points along the edges of what is used of scan k (inside its trim), in the mosaic by the rigid
+    poses, where no other scan covers them -- the outside of the set -- and one point on past each end, so a
+    stretch of outside is held to its very end, however short.  A neighbour covers a point only where its own
+    pixels are matched and cut, inside its margin and trim."""
+    out, n = [], len(lay.sizes)
+    for k in range(n):
+        (x0, y0), (x1, y1) = lay.trim[k, [0, 2]], np.subtract(lay.sizes[k], 1) - lay.trim[k, [1, 3]]
+        x, y = (np.linspace(a, b, max(2, int((b - a) / step) + 1)) for a, b in ((x0, x1), (y0, y1)))
+        for u in (np.c_[x, 0 * x + y0], np.c_[x, 0 * x + y1], np.c_[0 * y + x0, y], np.c_[0 * y + x1, y]):
+            P, free = lay.rigid(k, u), np.ones(len(u), bool)
+            for j in set(range(n)) - {k}:
+                v = lay.rigid_inv(j, P)
+                free &= ~lay.valid_from_maps(j, v[:, 0], v[:, 1], margin=MARGIN_PX)
+            free = np.convolve(free, [1, 1, 1], "same") > 0
+            if free.any():
+                out.append((k, P[free]))
+    return out
+
+
 def refine(lay: Layout, store, paths, levels=LEVELS, progress: Progress = _quiet, workers: int = 6,
-           mesh: bool = True, scale: bool = False) -> dict:
+           mesh: bool = True, scale: bool = False, keep_outline: bool = False) -> dict:
     """Coarse to fine dense matching + mesh solves.  Returns the final pair residuals.
 
     A pair that first overlaps enough to be matched at a fine level (a narrow strip) can still be far off when the
     last level looks, and what it reports is that look: then it looks again after the solve.
 
     Without ``mesh`` nothing moves after the first level's rigid refit, so the levels in between have nothing
-    to improve: the first places the scans and the last measures what that placement left."""
+    to improve: the first places the scans and the last measures what that placement left.
+
+    ``keep_outline`` holds the outside of the set where the rigid poses put it (``outer_border``): the meshes
+    bend only inside."""
     if not mesh:
         levels = [levels[0], levels[-1]]
     total = sum(it for *_, it in levels)
@@ -637,7 +674,7 @@ def refine(lay: Layout, store, paths, levels=LEVELS, progress: Progress = _quiet
                     lay.reset_mesh(k)
                 continue
             if mesh:
-                solve_mesh(lay, sets, f)
+                solve_mesh(lay, sets, f, pins=outer_border(lay) if keep_outline else ())
     return last
 
 
@@ -681,7 +718,8 @@ def trim_sides(lay: Layout, px: np.ndarray) -> None:
 
 
 def align_set(store, paths, progress: Progress = _quiet, poses=None, max_deg: float = 3.0,
-              tilts=None, trim=None, mesh: bool = True, scale: bool = False) -> tuple[Layout, dict]:
+              tilts=None, trim=None, mesh: bool = True, scale: bool = False,
+              keep_outline: bool = False) -> tuple[Layout, dict]:
     """Paths of one artwork's scans -> (Layout, report).
 
     ``poses`` are rough hand placements: they say where to look (``coarse_edges``) and are what
@@ -695,6 +733,10 @@ def align_set(store, paths, progress: Progress = _quiet, poses=None, max_deg: fl
     Without ``mesh`` the scans are only turned and shifted, never bent -- Photoshop's "Reposition".  Each
     sheet then keeps the bow it had on the glass, which the graph cut hides in paint and shows wherever a
     hard edge crosses a seam; the report's residuals say by how much.
+
+    With ``keep_outline`` they still bend, but only inside: where a scan's edge is the outside of the set it
+    stays where the turn and shift put it, so the outline keeps the scanner's own geometry -- straight, square,
+    true to size -- and the seams close by bending what lies between.
     """
     n = len(paths)
     for k, p in enumerate(paths):
@@ -744,7 +786,8 @@ def align_set(store, paths, progress: Progress = _quiet, poses=None, max_deg: fl
     report["disconnected"] = groups if len(groups) > 1 else []
     if trim is not None:
         trim_sides(lay, np.asarray(trim, float).reshape(n))
-    report["residual"] = {f"{a + 1}-{b + 1}": v for (a, b), v in refine(lay, store, paths, progress=progress, mesh=mesh, scale=scale).items()}
+    report["residual"] = {f"{a + 1}-{b + 1}": v for (a, b), v in refine(lay, store, paths, progress=progress, mesh=mesh, scale=scale,
+                                                                                   keep_outline=keep_outline).items()}
     a = lay.anchor
     turn = {k: round(_turn(lay, a, k) / (math.pi / 2)) % 4 for k in next(g for g in groups if a in g)}
     report["turned"] = {str(k + 1): 90 * t for k, t in turn.items() if t} if hint is None else {}

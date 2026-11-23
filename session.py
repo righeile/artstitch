@@ -96,6 +96,7 @@ class Session:
         self.max_deg = 3.0
         self.trim_mm = 0.0                              # the bend where the sheet runs off the glass, cut before matching
         self.warp = True                                # off: scans are only turned and shifted, never bent (Reposition)
+        self.keep_outline = False                       # on: they bend only inside, the outside stays where the scanner put it
         self.even = True                                # off: no shared falloff and no low-band blend at the cuts
         self.trimmed: dict[int, list[str]] = {}         # per scan, the sides the last alignment cut (edges.SIDES)
         self.tilts: list[float] | None = None           # degrees the paper lay at on the glass, if the scanner said
@@ -147,7 +148,7 @@ class Session:
         lay, report = align_set(self.store, self.paths, _sliced(progress, 0, 0.8 if seams else 1),
                                 poses=poses, max_deg=0.0 if self.cam else self.max_deg,    # photographs come flattened into one plane, cut upright
                                 tilts=None if poses is not None else self.tilts, trim=self.trim_px(),
-                                mesh=self.warp, scale=not self.warp)
+                                mesh=self.warp, scale=not self.warp, keep_outline=self.keep_outline)
         self.layout, self.report, self.plan, self.geom, self._sides = lay, clean(report), None, None, None
         self.trimmed = {k: [s for s, v in zip(edges.SIDES, lay.trim[k]) if v > 0] for k in range(len(self.paths))}
         self.patches, self._undo, self._retouch = [], [], patch.Retouch()   # they were put on pixels that may have moved
@@ -459,8 +460,8 @@ class Session:
                                                 int(math.ceil(ext[1][1] - math.floor(ext[0][1]))) + 1],
             "report": {k: v for k, v in self.report.items() if k != "edges"},
             "geom": self.geom, "result_size": self.result_size(), "adj": self.adj, "max_deg": self.max_deg,
-            "trim_mm": self.trim_mm, "warp": self.warp, "even": self.even, "tilts": self.tilts,
-            "dpi": self.dpi, "exports": self.exports, "ver": self.ver, "key": self.key, "open": True,
+            "trim_mm": self.trim_mm, "warp": self.warp, "keep_outline": self.keep_outline, "even": self.even,
+            "tilts": self.tilts, "dpi": self.dpi, "exports": self.exports, "ver": self.ver, "key": self.key, "open": True,
             "patched": len(self.patches), "undo": len(self._undo), "camera": bool(self.photos),
             "qc": self.qc() if lay is not None else [],
         })
@@ -590,8 +591,8 @@ class Session:
 
     def to_dict(self) -> dict:
         return clean({"format": FORMAT, "name": self.name, "paths": self.paths, "max_deg": self.max_deg, "dpi": self.dpi,
-                      "trim_mm": self.trim_mm, "warp": self.warp, "even": self.even, "tilts": self.tilts,
-                      "photos": self.photos, "cam": self.cam,
+                      "trim_mm": self.trim_mm, "warp": self.warp, "keep_outline": self.keep_outline, "even": self.even,
+                      "tilts": self.tilts, "photos": self.photos, "cam": self.cam,
                       "layout": None if self.layout is None else self.layout.to_dict(), "report": self.report,
                       "plan": None if self.plan is None else self.plan.to_dict(), "geom": self.geom, "adj": self.adj,
                       "patches": self.patches, "exports": self.exports})
@@ -619,6 +620,7 @@ class Session:
         s.trim_mm, s.tilts = float(d.get("trim_mm") or 0.0), d.get("tilts")
         s.photos, s.cam = d.get("photos") or [], d.get("cam") or {}
         s.warp = bool(d.get("warp", True))              # sets saved before Reposition existed were all warped
+        s.keep_outline = bool(d.get("keep_outline", False))
         s.even = bool(d.get("even", True))              # and their plan carries no field, so they look unchanged
         s.layout = None if d.get("layout") is None else Layout.from_dict(d["layout"])
         s.plan = None if d.get("plan") is None else Plan.from_dict(d["plan"])
