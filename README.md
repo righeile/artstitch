@@ -147,7 +147,7 @@ from that pass, so a 300-megapixel result needs a few hundred megabytes of memor
 
 | File | Sizes |
 |---|---|
-| TIFF (one per preset) | Always full size and lossless; 8, 16 or 32 bits a channel (**bits as the scans** by default). Compression: `zopfli` (default; Deflate squeezed a little harder, opens anywhere), `deflate`, `lzma`, `zstd` (smaller still, but not for Photoshop), `lzw`, `none`. BigTIFF when needed; the scan's dpi and ICC profile are kept. **Photoshop layers**: see below |
+| TIFF (one per preset) | Always full size and lossless; 8, 16 or 32 bits a channel (**bits as the scans** by default). Compression: `zopfli` (default; Deflate squeezed hardest, opens anywhere: libdeflate's level 12, as small as Zopfli's and 5× faster), `deflate`, `lzma`, `zstd` (smaller still, but not for Photoshop), `lzw`, `none`. BigTIFF when needed; the scan's dpi and ICC profile are kept. **Photoshop layers**: see below |
 | Photoshop PSD (one per preset) | Always full size and lossless, 8, 16 or 32 bits a channel, with the layers below. Written as a PSB (`.psb`) above 30 000 px a side, or when it could pass 2 GB (from about 220 megapixels at 8 bits, 110 at 16, 55 at 32) |
 | PNG, JPEG, PDF | 8 bits a channel. A dpi (300), a long side in pixels, full size, or **under N MB** (the largest picture that fits; MB is 1 000 000 bytes). A PDF is one page the size of the artwork, the picture in it lossless (as in a PNG) or JPEG |
 

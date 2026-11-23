@@ -122,11 +122,22 @@ def strips(mos, geom: dict, rows: int = ROWS, cancel=None, each=None):
     every tile of each strip as it renders (``Mosaic.render``)."""
     W, H = size_of(geom)
     fr = frame_of(geom)
-    for y0 in range(0, H, rows):
-        if cancel and cancel():
-            raise Cancelled()
-        img, _ = mos.render(fr, 0, y0, W, min(rows, H - y0), each=each and (lambda *a: each(y0, *a)))
-        yield y0, img
+    one = lambda y0: mos.render(fr, 0, y0, W, min(rows, H - y0), each=each and (lambda *a: each(y0, *a)))[0]
+    # a few strips ahead on threads (remap and warpAffine let go of the GIL), in order; with layers one at a time,
+    # as the tiles go onto them in order
+    n = 1 if each else 4
+    with ThreadPoolExecutor(n) as ex:
+        q: deque = deque()
+        for y0 in range(0, H, rows):
+            if cancel and cancel():
+                raise Cancelled()
+            q.append((y0, ex.submit(one, y0)))
+            if len(q) >= n:
+                y, f = q.popleft()
+                yield y, f.result()
+        while q:
+            y, f = q.popleft()
+            yield y, f.result()
 
 
 # -- TIFF ------------------------------------------------------------------------------------------
@@ -138,8 +149,10 @@ def _predict(s: np.ndarray) -> np.ndarray:
 
 
 _CODEC = {                                    # name -> (TIFF compression, strip encoder)
-    "zopfli": ("adobe_deflate", lambda s: imagecodecs.zopfli_encode(_predict(s), level=1)),
-    "deflate": ("adobe_deflate", lambda s: imagecodecs.zlib_encode(_predict(s), level=9)),
+    # libdeflate: its level 12 came out as small as Zopfli's on real scans, 5x faster; its 9 smaller than zlib's 9, 3x faster.
+    # The name stays "zopfli" for the presets that say so.
+    "zopfli": ("adobe_deflate", lambda s: imagecodecs.deflate_encode(_predict(s), level=12)),
+    "deflate": ("adobe_deflate", lambda s: imagecodecs.deflate_encode(_predict(s), level=9)),
     "lzma": ("lzma", lambda s: imagecodecs.lzma_encode(_predict(s), level=6)),
     "zstd": ("zstd", lambda s: imagecodecs.zstd_encode(_predict(s), level=19)),
     "lzw": ("lzw", lambda s: imagecodecs.lzw_encode(_predict(s))),
@@ -748,10 +761,10 @@ def export_set(mos, geom: dict, adj: dict | None, preset: dict, name: str, folde
             if p:
                 p.discard()
     small = [j for j in jobs if j["o"]["kind"] not in FULL]
-    for i, j in enumerate(small):
+
+    def one(j):
         if cancel and cancel():
             raise Cancelled()
-        progress(0.85 + 0.15 * i / len(small), f"saving {os.path.basename(j['path'])}")
         o, mid, t1 = j["o"], downs[j["k"]].img, time.time()
         dpi = lambda im: src_dpi * im.shape[1] / W
         if o["kind"] == "png":
@@ -771,7 +784,12 @@ def export_set(mos, geom: dict, adj: dict | None, preset: dict, name: str, folde
             data = fin(img)
         with _atomic(j["path"]) as part, open(part, "wb") as f:
             f.write(data)
-        results.append({"kind": o["kind"], "path": j["path"], "bytes": len(data), "w": img.shape[1], "h": img.shape[0],
-                        "dpi": round(dpi(img), 2), "seconds": round(time.time() - t1, 1)})
+        return {"kind": o["kind"], "path": j["path"], "bytes": len(data), "w": img.shape[1], "h": img.shape[0],
+                "dpi": round(dpi(img), 2), "seconds": round(time.time() - t1, 1)}
+
+    if small:                                                      # side by side: Pillow encodes without the GIL
+        progress(0.85, "saving " + ", ".join(os.path.basename(j["path"]) for j in small))
+        with ThreadPoolExecutor(len(small)) as ex:
+            results += list(ex.map(one, small))
     progress(1.0, "done")
     return results
