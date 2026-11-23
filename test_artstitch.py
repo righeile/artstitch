@@ -173,6 +173,36 @@ def test_tiff_is_lossless_whatever_the_compression():
             assert sizes["zopfli"] <= sizes["deflate"] and sizes["lzma"] < sizes["lzw"], sizes
 
 
+def test_png_deflated_in_pieces():
+    """Past 4 MB of rows export._png deflates them in pieces on threads: one whole zlib stream, every CRC right, the
+    same pixels, dpi and profile.  Below that, Pillow's own deflate stream."""
+    import io
+    from PIL import Image
+
+    def stream(png):                                            # the IDAT data, each chunk's CRC checked
+        i, z = 8, b""
+        while i < len(png):
+            n, key = struct.unpack(">I4s", png[i:i + 8])
+            assert struct.unpack(">I", png[i + 8 + n:i + 12 + n])[0] == zlib.crc32(png[i + 4:i + 8 + n]), key
+            z += png[i + 8:i + 8 + n] if key == b"IDAT" else b""
+            i += 12 + n
+        return z
+    rows = lambda png: zlib.decompress(stream(png))             # the filtered rows; checks the Adler-32 at the end
+    rng = np.random.default_rng(5)
+    img = (np.add.outer(np.arange(2000), np.arange(1500))[..., None] // 7 % 256 + rng.integers(0, 6, (2000, 1500, 3))).astype(np.uint8)
+    icc = b"not really a profile" * 8
+    for im in (img, img[:200, :300]):                          # 9 MB of rows, in 3 pieces; 180 kB in one
+        png, ref = export._png(im, icc, 300.0), io.BytesIO()
+        Image.fromarray(im).save(ref, "PNG", compress_level=0, dpi=(300.0, 300.0), icc_profile=icc)
+        assert rows(png) == rows(ref.getvalue())
+        back = Image.open(io.BytesIO(png))
+        assert np.array_equal(np.asarray(back), im) and back.info["icc_profile"] == icc, im.shape
+        assert np.allclose(back.info["dpi"], 300, atol=0.01)
+    ref = io.BytesIO()
+    Image.fromarray(img[:200, :300]).save(ref, "PNG", compress_level=9, dpi=(300.0, 300.0), icc_profile=icc)
+    assert stream(png) == stream(ref.getvalue())
+
+
 def test_export_presets_sizes_and_names():
     ok = export.DEFAULT_PRESET
     assert export.check_preset(ok) == []
