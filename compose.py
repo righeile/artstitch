@@ -311,10 +311,21 @@ def _unglared(imgs, valids) -> list[np.ndarray]:
 def _cut(imgs, corners, masks, cost: str = "COST_COLOR") -> list[np.ndarray]:
     """OpenCV graph-cut seams: returns the masks after the cut (mutually exclusive)."""
     finder = cv2.detail_GraphCutSeamFinder(cost)
-    ms = [m.copy() for m in masks]
-    out = finder.find([np.ascontiguousarray(i, np.float32) for i in imgs], list(corners), ms)
-    res = out if out is not None else ms
-    return [np.asarray(m.get() if hasattr(m, "get") else m) for m in res]
+    # each tile handed over cut to what it covers: OpenCV builds a graph over the overlap of the rectangles,
+    # so tiles given as the whole canvas made every pair, touching or not, a graph of the whole canvas
+    boxes = []
+    for m in masks:
+        rows, cols = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0))
+        boxes.append((rows[0], rows[-1] + 1, cols[0], cols[-1] + 1) if len(rows) else (0, 1, 0, 1))
+    ms = [np.ascontiguousarray(m[y0:y1, x0:x1]) for m, (y0, y1, x0, x1) in zip(masks, boxes)]
+    out = finder.find([np.ascontiguousarray(i[y0:y1, x0:x1], np.float32) for i, (y0, y1, x0, x1) in zip(imgs, boxes)],
+                      [(int(c[0] + x0), int(c[1] + y0)) for c, (y0, y1, x0, x1) in zip(corners, boxes)], ms)
+    res = []
+    for m, r, (y0, y1, x0, x1) in zip(masks, out if out is not None else ms, boxes):
+        full = np.zeros_like(m)
+        full[y0:y1, x0:x1] = np.asarray(r.get() if hasattr(r, "get") else r)
+        res.append(full)
+    return res
 
 
 def _fill_gaps(lab: np.ndarray, valid_any: np.ndarray) -> np.ndarray:

@@ -18,6 +18,8 @@ held whole.
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -28,6 +30,7 @@ from scipy.spatial import cKDTree
 
 import export
 import patch
+import tiles
 
 D = 15                                        # px: dust narrower than this is found (a third of a mm at 1200 dpi)
 KEEP = 10.0                                   # score a speck needs to be kept at all (below, thousands of grains)
@@ -306,23 +309,37 @@ def find(mos, geom: dict, retouch=None, progress=None, cancel=None):
     fr = export.frame_of(geom)
     got, thumbs = [], []
     h2 = THUMB // 2
-    for y0 in range(0, H, ROWS):
-        if cancel and cancel():
-            raise export.Cancelled()
-        if progress:
-            progress(y0 / H, "looking for dust")
+
+    def strip(y0):
         ya, yb = max(y0 - MARGIN, 0), min(y0 + ROWS + MARGIN, H)
         img, cov = mos.render(fr, 0, ya, W, yb - ya)
         if retouch:
             retouch(ya, img)
+        out = []
         for item, cy, cx in found_in(img, cov, slice(y0 - ya, y0 - ya + ROWS), ya == 0, yb == H):
             item["pts"] = [[x, y + ya] for x, y in item["pts"]]
             y, x = int(round(cy)), int(round(cx))
             t = np.zeros((THUMB, THUMB, 3), np.float32)
             a, b, c, d = max(y - h2, 0), min(y + h2, img.shape[0]), max(x - h2, 0), min(x + h2, W)
             t[a - (y - h2):b - (y - h2), c - (x - h2):d - (x - h2)] = img[a:b, c:d]
-            got.append(item)
-            thumbs.append(export.q8(t))
+            out.append((item, export.q8(t)))
+        return out
+
+    # strips side by side: the rendering and the filters are OpenCV and numpy, which let go of the GIL.
+    # half a GB a strip for a result 15000 px wide: one strip per 8 GB of memory, 8 at most (8.4 s, not 25, for 300 MP)
+    starts = list(range(0, H, ROWS))
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1, max(1, tiles.ram_bytes() // (8 << 30)))) as ex:
+        futs = [ex.submit(strip, y0) for y0 in starts]
+        for k, fu in enumerate(futs):
+            if cancel and cancel():
+                for g in futs:
+                    g.cancel()
+                raise export.Cancelled()
+            if progress:
+                progress(starts[k] / H, "looking for dust")
+            for item, t in fu.result():
+                got.append(item)
+                thumbs.append(t)
     order = sorted(range(len(got)), key=lambda k: (got[k]["shape"] != "hair", -got[k]["score"]))[:MOST]
     items = [{**got[k], "i": j} for j, k in enumerate(order)]
     sheet = np.zeros((max(1, math.ceil(len(items) / COLS)) * THUMB, COLS * THUMB, 3), np.uint8)

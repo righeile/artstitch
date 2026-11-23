@@ -120,7 +120,7 @@ the histology parts taken out.
    whatever the straightening, crop or turn, are saved with the session and go
    into every export. Stitching again removes them: the pixels under them may
    have moved.
-   **Find dust** looks through the whole result (about 45 s for 300 megapixels)
+   **Find dust** looks through the whole result (about 10 s for 300 megapixels, several strips at a time)
    for hairs, specks and lint that stand out from the grain round them, by
    default 12 times as much; two sliders go lower, hairs to 8 times and specks
    to 10. A hair is a line thinner than a brush paints

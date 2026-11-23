@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 import scipy.sparse as sp
 from scipy.optimize import least_squares
+from scipy.linalg import block_diag
 from scipy.sparse.linalg import splu
 
 from geometry import Frame, Layout, rot
@@ -420,7 +421,7 @@ def render_hp(lay: Layout, store, paths, k: int, f: int, frame: Frame, hw, sigma
 
 def _par(m, c, p):
     d = m - 2 * c + p
-    return 0.0 if abs(d) < 1e-9 else float(np.clip(0.5 * (m - p) / d, -0.75, 0.75))
+    return np.where(np.abs(d) < 1e-9, 0.0, np.clip(0.5 * (m - p) / np.where(np.abs(d) < 1e-9, 1.0, d), -0.75, 0.75))
 
 
 def dense_pair(lay: Layout, store, paths, a: int, b: int, f: int, T: int, S: int,
@@ -442,26 +443,28 @@ def dense_pair(lay: Layout, store, paths, a: int, b: int, f: int, T: int, S: int
     tpl_ok = cv2.boxFilter(va.astype(np.float32), -1, (T, T), normalize=True, borderType=cv2.BORDER_CONSTANT)
     win_ok = cv2.boxFilter(vb.astype(np.float32), -1, (T + 2 * S, T + 2 * S), normalize=True,
                            borderType=cv2.BORDER_CONSTANT)
+    A64 = A.astype(np.float64)                              # every patch's spread at once, not a std() apiece
+    mean = cv2.boxFilter(A64, -1, (T, T), normalize=True, borderType=cv2.BORDER_CONSTANT)
+    spread = np.sqrt(np.maximum(cv2.boxFilter(A64 * A64, -1, (T, T), normalize=True, borderType=cv2.BORDER_CONSTANT) - mean * mean, 0))
     step = max(T // 2, 8)
     out = []
     for y0 in range(S, H_ - T - S, step):
         for x0 in range(S, W_ - T - S, step):
             cy, cx = y0 + T // 2, x0 + T // 2
-            if tpl_ok[cy, cx] < 0.999 or win_ok[cy, cx] < 0.999:
+            if tpl_ok[cy, cx] < 0.999 or win_ok[cy, cx] < 0.999 or spread[cy, cx] < min_std:
                 continue
             tpl = A[y0:y0 + T, x0:x0 + T]
-            if float(tpl.std()) < min_std:
-                continue
             r = cv2.matchTemplate(B[y0 - S:y0 + T + S, x0 - S:x0 + T + S], tpl, cv2.TM_CCOEFF_NORMED)
             _, mx, _, (px, py) = cv2.minMaxLoc(r)
             if mx < min_ncc or px in (0, r.shape[1] - 1) or py in (0, r.shape[0] - 1):
                 continue                                    # on the search border: the true shift may lie outside
-            sx = _par(r[py, px - 1], r[py, px], r[py, px + 1])
-            sy = _par(r[py - 1, px], r[py, px], r[py + 1, px])
-            out.append((x0 + (T - 1) / 2.0, y0 + (T - 1) / 2.0, px + sx - S, py + sy - S, mx))
+            out.append((x0 + (T - 1) / 2.0, y0 + (T - 1) / 2.0, px - S, py - S, mx,
+                        r[py, px - 1], r[py, px + 1], r[py - 1, px], r[py + 1, px]))
     if not out:
         return None
     o = np.array(out)
+    o[:, 2] += _par(o[:, 5], o[:, 4], o[:, 6])             # the peak to a fraction of a pixel, all at once
+    o[:, 3] += _par(o[:, 7], o[:, 4], o[:, 8])
     X = fr.to_mosaic(o[:, :2])
     return X, o[:, 2:4] * f, o[:, 4]
 
@@ -491,9 +494,13 @@ def _unaffine(gy: int, gx: int):
     A scan may be shifted, turned and stretched as freely as this says nothing: those are the affine
     fields, and the scanner is not exact.  Everything else is the paper bending, and this is its size.
     """
+    return sp.csr_matrix(np.eye(gy * gx) - (Q := _affine(gy, gx)) @ Q.T)
+
+
+def _affine(gy: int, gx: int) -> np.ndarray:
+    """An orthonormal basis of a mesh's affine fields: 1, x, y over its nodes, (gy*gx, 3)."""
     y, x = np.mgrid[0:gy, 0:gx]
-    M = np.c_[np.ones(gy * gx), x.ravel() - (gx - 1) / 2.0, y.ravel() - (gy - 1) / 2.0]
-    return sp.csr_matrix(np.eye(gy * gx) - M @ np.linalg.pinv(M))
+    return np.linalg.qr(np.c_[np.ones(gy * gx), x.ravel() - (gx - 1) / 2.0, y.ravel() - (gy - 1) / 2.0])[0]
 
 
 #: What holds the meshes' one free direction.  With no scan pinned, adding the same field to every
@@ -540,13 +547,18 @@ def solve_mesh(lay: Layout, sets: list[tuple], f: int, sigma_c: float = 3.0, rob
     w = np.concatenate(wts)
 
     L = sp.block_diag([_bending(*lay.D[k].shape[:2]) for k in free], format="csr") / sigma_c
-    R = sp.block_diag([_unaffine(*lay.D[k].shape[:2]) for k in free], format="csr")
-    reg = L.T @ L + (R.T @ R) * STIFF + sp.identity(N) * GAUGE
+    # _unaffine is I - QQ^T, a projector, so its square is itself: STIFF (I - QQ^T).  Formed whole, its blocks are
+    # dense and the factorisation fills them; kept apart, the system is sparse less a rank-3-a-scan part, which
+    # Woodbury's identity takes back for 3 more solves a scan.  Same answer, the dense part never built.
+    U = block_diag(*[_affine(*lay.D[k].shape[:2]) for k in free])
+    reg = L.T @ L + sp.identity(N) * (STIFF + GAUGE)
 
     rob = np.ones(r0)
     for _ in range(robust):
         Wd = sp.diags(w * rob)
-        x = splu((A.T @ Wd @ A + reg).tocsc()).solve(A.T @ Wd @ rhs)
+        lu = splu((A.T @ Wd @ A + reg).tocsc())
+        z, Y = lu.solve(A.T @ Wd @ rhs), lu.solve(U)
+        x = z + Y @ np.linalg.solve(np.eye(U.shape[1]) / STIFF - U.T @ Y, U.T @ z)
         res = np.hypot(*(A @ x - rhs).T)
         c = max(1.5 * f * 0.15 * 3, 1.0)                        # ~3 sigma of the matcher at this scale
         rob = 1.0 / (1.0 + (res / c) ** 2)
