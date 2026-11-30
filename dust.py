@@ -164,8 +164,10 @@ def across(img: np.ndarray, Q: np.ndarray, sign: float = 1.0) -> tuple[float, fl
 
 def hairs(img: np.ndarray, g: np.ndarray, cov: np.ndarray, rows: slice | None = None, top: bool = True,
           bottom: bool = True):
-    """Hairs in a strip (float RGB 0..1, ``g`` its luma, uint8): [(item, y, x)] as ``specks``, and the mask of their
-    pixels.  The line filter runs on the top-hat at half size; a hair is followed along the middle of what it finds,
+    """Hairs in a strip (float RGB 0..1, ``g`` its luma, uint8): [(item, y, x)] as ``specks`` -- but kept when any of
+    their pixels is in ``rows``, not their center: a hair longer than the strip is shown is kept in pieces, one by each
+    strip it reaches, which ``find`` joins -- and the mask of their pixels.  The line filter runs on the top-hat at
+    half size; a hair is followed along the middle of what it finds,
     cut to where the hair's own pixels are, and kept if long and thin with the same paint either side: a dot or
     shorter is a speck, wider or between two paints was painted."""
     h, w = g.shape
@@ -211,8 +213,9 @@ def hairs(img: np.ndarray, g: np.ndarray, cov: np.ndarray, rows: slice | None = 
             P = P[k.min():k.max() + 1]
             span = float(np.hypot(*np.diff(P, axis=0).T).sum()) if len(P) > 1 else 0.0
             cy = float(qy.mean()) + win[0].start
-            if span < SHORT or (rows is not None and not rows.start <= cy < rows.stop):
-                continue
+            if span < SHORT or (rows is not None and not (win[0].start + qy.min() < rows.stop
+                                                          and win[0].start + qy.max() >= rows.start)):
+                continue                                                    # short, or it never reaches the rows
             pts = cv2.approxPolyDP(P.astype(np.float32)[:, None], 0.75, False)[:, 0].astype(float)
             r = float(polyline_distance(Q, pts).max()) + 2.0
             fw, sides = across(img, dense(P) + (win[1].start, win[0].start), 1.0 if kind == "light" else -1.0)
@@ -301,10 +304,32 @@ def specks(g: np.ndarray, cov: np.ndarray, rows: slice | None = None, top: bool 
     return out
 
 
+def joined(P: np.ndarray, Q: np.ndarray, y: int) -> np.ndarray | None:
+    """One line along ``P`` and ``Q`` (points a pixel apart or closer), pieces of a hair that the strips either side
+    of row ``y`` found, if they come within 4 px of each other in the rows both strips see (``MARGIN`` either side of
+    ``y``); else None.  They are cut where they meet nearest ``y``, away from where either strip's window cut the
+    hair, and from there each way the piece that reaches further goes on."""
+    a, b = (np.nonzero((R[:, 1] >= y - MARGIN) & (R[:, 1] < y + MARGIN))[0] for R in (P, Q))
+    if not (len(a) and len(b)):
+        return None
+    d, k = cKDTree(Q[b]).query(P[a])
+    if not (d <= 4.0).any():
+        return None
+    m = int(np.argmin(np.where(d <= 4.0, np.abs(P[a, 1] - y), np.inf)))
+    i, j = a[m], b[k[m]]
+    way = lambda R, n: R[min(n + 3, len(R) - 1)] - R[max(n - 3, 0)]
+    if way(P, i) @ way(Q, j) < 0:                                       # Q turned to run the way P does
+        Q, j = Q[::-1], len(Q) - 1 - j
+    sP, sQ = (np.r_[0.0, np.cumsum(np.hypot(*np.diff(R, axis=0).T))] for R in (P, Q))
+    return np.vstack([P[:i + 1] if sP[i] >= sQ[j] else Q[:j + 1],
+                      P[i:] if sP[-1] - sP[i] >= sQ[-1] - sQ[j] else Q[j:]])
+
+
 def find(mos, geom: dict, retouch=None, progress=None, cancel=None):
     """Dust in the result of ``geom``: (items, hairs first, each strongest first, with points in result px and an
     ``i`` that is their place in the sheet; the sheet: THUMB-px pictures of them in rows of COLS, uint8 RGB,
-    unadjusted).  ``retouch(y0, img)`` puts the patches so far into a strip."""
+    unadjusted).  ``retouch(y0, img)`` puts the patches so far into a strip.  A hair across strips is one item, its
+    pieces joined: scored as its surest piece and shown by that piece's picture."""
     W, H = export.size_of(geom)
     fr = export.frame_of(geom)
     got, thumbs = [], []
@@ -327,7 +352,7 @@ def find(mos, geom: dict, retouch=None, progress=None, cancel=None):
 
     # strips side by side: the rendering and the filters are OpenCV and numpy, which let go of the GIL.
     # half a GB a strip for a result 15000 px wide: one strip per 8 GB of memory, 8 at most (8.4 s, not 25, for 300 MP)
-    starts = list(range(0, H, ROWS))
+    starts, at = list(range(0, H, ROWS)), []                     # at: the strip each was found in
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1, max(1, tiles.ram_bytes() // (8 << 30)))) as ex:
         futs = [ex.submit(strip, y0) for y0 in starts]
         for k, fu in enumerate(futs):
@@ -340,7 +365,33 @@ def find(mos, geom: dict, retouch=None, progress=None, cancel=None):
             for item, t in fu.result():
                 got.append(item)
                 thumbs.append(t)
-    order = sorted(range(len(got)), key=lambda k: (got[k]["shape"] != "hair", -got[k]["score"]))[:MOST]
+                at.append(starts[k])
+    line = {k: dense(np.asarray(it["pts"], float)) for k, it in enumerate(got) if it["shape"] == "hair"}
+    up = {k: k for k in line}                                    # a piece joined to another points at it
+
+    def root(k):
+        while up[k] != k:
+            k = up[k]
+        return k
+
+    # ponytail: every pair of pieces in neighboring strips is tried, 44,000 tries for 750 hairs, a quarter second;
+    # leave out pieces that never reach the rows two strips share if hairs ever run to thousands
+    for k in line:
+        for j in line:
+            if at[j] + ROWS != at[k]:
+                continue
+            a, b = root(j), root(k)
+            L = None if a == b else joined(line[a], line[b], at[k])
+            if L is None:
+                continue
+            A, B = got[a], got[b]                                # both hold the shared rows: area is the larger
+            pts = cv2.approxPolyDP(L.astype(np.float32)[:, None], 0.1, False)[:, 0].astype(float)   # the pieces' corners
+            got[a] = {**A, "score": max(A["score"], B["score"]), "levels": max(A["levels"], B["levels"]),
+                      "area": max(A["area"], B["area"]), "r": max(A["r"], B["r"]), "pts": np.round(pts, 2).tolist()}
+            thumbs[a] = thumbs[a] if A["score"] >= B["score"] else thumbs[b]
+            line[a], up[b] = L, a
+    order = sorted((k for k in range(len(got)) if up.get(k, k) == k),
+                   key=lambda k: (got[k]["shape"] != "hair", -got[k]["score"]))[:MOST]
     items = [{**got[k], "i": j} for j, k in enumerate(order)]
     sheet = np.zeros((max(1, math.ceil(len(items) / COLS)) * THUMB, COLS * THUMB, 3), np.uint8)
     for j, k in enumerate(order):

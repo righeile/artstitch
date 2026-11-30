@@ -1434,6 +1434,39 @@ def test_dust_finds_specks_and_hairs_not_the_paint():
     assert not stray, stray
 
 
+def test_dust_hair_across_two_strips_is_one_and_heals_whole():
+    """A faint hair from row 900 to 1171, longer than the rows both strips see round the border at 1024 (labkit's
+    check_dust case): no one strip sees both its ends, yet it is listed once, its stroke within 3 px of it all
+    along, and that stroke heals every pixel of it -- no stub left at either end."""
+    import dust
+    import patch
+    rng = np.random.default_rng(1)
+    H, W = dust.ROWS + 400, 600
+    paper, tint = 0.55 + 0.05 * np.linspace(0, 1, W)[None, :], np.array([1.0, 0.97, 0.9], np.float32)
+    img = np.repeat((paper + rng.normal(0, 3 / 255, (H, W)))[..., None], 3, 2).astype(np.float32) * tint
+    t = np.linspace(0, 1, 600)
+    hair = np.c_[100 + 400 * t, 900 + 300 * t + 30 * np.sin(5 * t)]
+    hl = img.copy()
+    cv2.polylines(hl, [np.round(hair * 16).astype(np.int32)], False, (0.2, 0.19, 0.17), 2, cv2.LINE_AA, 4)
+    img = np.clip(0.6 * img + 0.4 * hl, 0, 1)
+    cov = np.ones((H, W), bool)
+
+    class Mos:
+        def render(self, fr, x0, y0, w, h):
+            return img[y0:y0 + h, x0:x0 + w].copy(), cov[y0:y0 + h, x0:x0 + w].copy()
+
+    items, _ = dust.find(Mos(), {"angle_deg": 0.0, "pivot": [W / 2, H / 2], "crop": [0, 0, W, H]})
+    hairs = [it for it in items if it["shape"] == "hair"]
+    assert len(hairs) == 1, items
+    P, r = np.array(hairs[0]["pts"]), hairs[0]["r"]
+    off = dust.polyline_distance(dust.dense(hair), P)
+    assert off.max() <= 3, f"the stroke misses the hair by {off.max():.1f} px at {dust.dense(hair)[off.argmax()].round()}"
+    dark = lambda im: im @ dust.LUMA < paper * float(tint @ dust.LUMA) - 15 / 255   # 5x the grain under the paper
+    healed = img.copy()
+    patch.heal_stroke(healed, cov, P, r, [None] * patch.count(P, r))
+    assert dark(img).sum() > 500 and not dark(healed).any(), (dark(img).sum(), np.argwhere(dark(healed))[:5])
+
+
 def test_dust_found_is_patched_and_not_found_again():
     """In the session: specks on a scan are found in the result, patched from what was found (one step to undo),
     and not found again; straightening forgets what was found."""
